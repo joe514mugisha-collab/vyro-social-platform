@@ -1,36 +1,143 @@
 
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { Heart, MessageCircle, Send, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useReducer, useRef } from "react";
+import {
+  Heart,
+  MessageCircle,
+  Send,
+  RefreshCw
+} from "lucide-react";
 import { supabase } from "../lib/supabase";
 
+const initialState = {
+  posts: [],
+  user: null,
+  body: "",
+  loading: true,
+  refreshing: false,
+  posting: false,
+  liking: [],
+  error: ""
+};
+
+function feedReducer(state, action) {
+  switch (action.type) {
+    case "SET_USER":
+      return { ...state, user: action.payload };
+
+    case "SET_BODY":
+      return { ...state, body: action.payload };
+
+    case "LOAD_START":
+      return {
+        ...state,
+        loading: state.posts.length === 0,
+        refreshing: state.posts.length > 0,
+        error: ""
+      };
+
+    case "LOAD_SUCCESS":
+      return {
+        ...state,
+        posts: action.payload,
+        loading: false,
+        refreshing: false,
+        error: ""
+      };
+
+    case "LOAD_ERROR":
+      return {
+        ...state,
+        loading: false,
+        refreshing: false,
+        error: action.payload
+      };
+
+    case "POST_START":
+      return { ...state, posting: true, error: "" };
+
+    case "POST_SUCCESS":
+      return { ...state, body: "" };
+
+    case "POST_END":
+      return { ...state, posting: false };
+
+    case "LIKE_START":
+      return {
+        ...state,
+        liking: [...state.liking, action.payload],
+        posts: state.posts.map(post =>
+          post.id === action.payload
+            ? { ...post, liked: true }
+            : post
+        ),
+        error: ""
+      };
+
+    case "LIKE_SUCCESS":
+      return {
+        ...state,
+        liking: state.liking.filter(id => id !== action.payload)
+      };
+
+    case "LIKE_ERROR":
+      return {
+        ...state,
+        liking: state.liking.filter(id => id !== action.payload.id),
+        posts: state.posts.map(post =>
+          post.id === action.payload.id
+            ? { ...post, liked: false }
+            : post
+        ),
+        error: action.payload.error
+      };
+
+    case "SET_ERROR":
+      return { ...state, error: action.payload };
+
+    default:
+      return state;
+  }
+}
+
 export default function Feed() {
-  const [posts, setPosts] = useState([]);
-  const [body, setBody] = useState("");
-  const [user, setUser] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [posting, setPosting] = useState(false);
-  const [liking, setLiking] = useState([]);
-  const [error, setError] = useState("");
+  const [state, dispatch] = useReducer(feedReducer, initialState);
+
+  const requestId = useRef(0);
+  const mounted = useRef(false);
+  const likingIds = useRef(new Set());
+
+  const {
+    posts,
+    user,
+    body,
+    loading,
+    refreshing,
+    posting,
+    liking,
+    error
+  } = state;
 
   const load = useCallback(async () => {
-    setLoading(true);
-    setError("");
+    if (!supabase) {
+      dispatch({
+        type: "LOAD_ERROR",
+        payload: "Supabase connection is unavailable."
+      });
+      return;
+    }
+
+    const currentRequest = ++requestId.current;
+    dispatch({ type: "LOAD_START" });
 
     try {
-      if (!supabase) {
-        throw new Error("Supabase connection is unavailable.");
-      }
-
       const {
         data: { user: currentUser },
         error: authError
       } = await supabase.auth.getUser();
 
       if (authError) throw authError;
-
-      setUser(currentUser);
 
       const { data, error: fetchError } = await supabase
         .from("posts")
@@ -40,67 +147,94 @@ export default function Feed() {
           author_id,
           media_url,
           profiles!posts_author_id_fkey (
-            full_name,
-            username
+            display_name,
+            username,
+            avatar_url
           )
         `)
-        .order("id", { ascending: false })
+        .order("created_at", { ascending: false })
         .limit(30);
 
       if (fetchError) throw fetchError;
 
-      setPosts(data || []);
+      if (!mounted.current || currentRequest !== requestId.current) {
+        return;
+      }
+
+      dispatch({ type: "SET_USER", payload: currentUser });
+      dispatch({ type: "LOAD_SUCCESS", payload: data || [] });
+
     } catch (err) {
-      setError(err.message || "Unable to load your feed.");
-    } finally {
-      setLoading(false);
+      if (mounted.current && currentRequest === requestId.current) {
+        dispatch({
+          type: "LOAD_ERROR",
+          payload: err.message || "Unable to load your feed."
+        });
+      }
     }
   }, []);
 
   useEffect(() => {
+    mounted.current = true;
     load();
+
+    return () => {
+      mounted.current = false;
+      requestId.current++;
+    };
   }, [load]);
 
   async function publish() {
     if (!user) {
-      setError("Please sign in before publishing.");
+      dispatch({
+        type: "SET_ERROR",
+        payload: "Please sign in before publishing."
+      });
       return;
     }
 
-    if (!body.trim() || posting) return;
+    const content = body.trim();
 
-    setPosting(true);
-    setError("");
+    if (!content || posting) return;
+
+    dispatch({ type: "POST_START" });
 
     try {
       const { error: insertError } = await supabase
         .from("posts")
         .insert({
-          body: body.trim(),
+          body: content,
           author_id: user.id
         });
 
       if (insertError) throw insertError;
 
-      setBody("");
+      dispatch({ type: "POST_SUCCESS" });
       await load();
+
     } catch (err) {
-      setError(err.message || "Your post could not be published.");
+      dispatch({
+        type: "SET_ERROR",
+        payload: err.message || "Unable to publish your post."
+      });
     } finally {
-      setPosting(false);
+      dispatch({ type: "POST_END" });
     }
   }
 
   async function like(post) {
     if (!user) {
-      setError("Please sign in to like posts.");
+      dispatch({
+        type: "SET_ERROR",
+        payload: "Please sign in to like posts."
+      });
       return;
     }
 
-    if (liking.includes(post.id)) return;
+    if (post.liked || likingIds.current.has(post.id)) return;
 
-    setLiking(current => [...current, post.id]);
-    setError("");
+    likingIds.current.add(post.id);
+    dispatch({ type: "LIKE_START", payload: post.id });
 
     try {
       const { error: likeError } = await supabase
@@ -112,23 +246,22 @@ export default function Feed() {
 
       if (likeError) throw likeError;
 
-      setPosts(current =>
-        current.map(item =>
-          item.id === post.id
-            ? { ...item, liked: true }
-            : item
-        )
-      );
+      dispatch({ type: "LIKE_SUCCESS", payload: post.id });
+
     } catch (err) {
-      setError(err.message || "Unable to like this post.");
+      dispatch({
+        type: "LIKE_ERROR",
+        payload: {
+          id: post.id,
+          error: err.message || "Unable to like this post."
+        }
+      });
     } finally {
-      setLiking(current =>
-        current.filter(id => id !== post.id)
-      );
+      likingIds.current.delete(post.id);
     }
   }
 
-  if (loading && posts.length === 0) {
+  if (loading) {
     return (
       <section className="card">
         <div className="empty">Loading your VYRO feed...</div>
@@ -146,7 +279,12 @@ export default function Feed() {
 
           <textarea
             value={body}
-            onChange={e => setBody(e.target.value)}
+            onChange={event =>
+              dispatch({
+                type: "SET_BODY",
+                payload: event.target.value
+              })
+            }
             placeholder="What's happening in your world?"
             disabled={posting}
           />
@@ -172,24 +310,32 @@ export default function Feed() {
         <section className="card notice">
           <p>{error}</p>
           <button onClick={load}>
-            <RefreshCw size={14} /> Try again
+            <RefreshCw size={14} /> Retry
           </button>
         </section>
       )}
 
-      {loading && posts.length > 0 && (
-        <div className="empty">Refreshing feed...</div>
+      {refreshing && (
+        <div className="muted small">Refreshing feed...</div>
       )}
 
       {posts.map(post => (
         <article className="card" key={post.id}>
           <div className="post-head">
-            <div className="avatar">
-              {(post.profiles?.full_name || "V")[0].toUpperCase()}
-            </div>
+            {post.profiles?.avatar_url ? (
+              <img
+                src={post.profiles.avatar_url}
+                alt=""
+                className="avatar"
+              />
+            ) : (
+              <div className="avatar">
+                {(post.profiles?.display_name || "V")[0].toUpperCase()}
+              </div>
+            )}
 
             <div>
-              <b>{post.profiles?.full_name || "VYRO member"}</b>
+              <b>{post.profiles?.display_name || "VYRO member"}</b>
               <div className="muted small">
                 @{post.profiles?.username || "member"}
               </div>
@@ -198,10 +344,18 @@ export default function Feed() {
 
           <div className="post-content">{post.body}</div>
 
+          {post.media_url && (
+            <img
+              src={post.media_url}
+              alt="Post media"
+              className="post-media"
+            />
+          )}
+
           <div className="post-actions">
             <button
               className={post.liked ? "liked" : ""}
-              disabled={liking.includes(post.id)}
+              disabled={liking.includes(post.id) || post.liked}
               onClick={() => like(post)}
             >
               <Heart size={17} />
@@ -215,7 +369,7 @@ export default function Feed() {
         </article>
       ))}
 
-      {!loading && posts.length === 0 && !error && (
+      {!posts.length && !error && (
         <section className="card empty">
           Your feed is ready. Be the first to share a post.
         </section>
@@ -223,5 +377,3 @@ export default function Feed() {
     </>
   );
 }
-
-
